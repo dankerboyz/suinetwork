@@ -3,9 +3,11 @@
 
 use crate::ObjectID;
 use crate::base_types::SuiAddress;
+use crate::error::{BoxError, ExecutionError, ExecutionErrorTrait};
 use move_binary_format::file_format::{CodeOffset, TypeParameterIndex};
 use move_core_types::language_storage::ModuleId;
 use serde::{Deserialize, Serialize};
+use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use sui_macros::EnumVariantOrder;
 use thiserror::Error;
@@ -25,6 +27,48 @@ pub enum ExecutionStatus {
 pub struct ExecutionFailure {
     pub error: ExecutionErrorKind,
     pub command: Option<CommandIndex>,
+}
+
+impl From<ExecutionError> for ExecutionFailure {
+    fn from(value: ExecutionError) -> Self {
+        let (kind, command) = value.to_execution_status();
+        Self {
+            error: kind,
+            command,
+        }
+    }
+}
+
+impl Error for ExecutionFailure {}
+
+impl Display for ExecutionFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "Execution Failure: {}", self.error)
+    }
+}
+
+impl ExecutionErrorTrait for ExecutionFailure {
+    fn new(kind: ExecutionErrorKind, command: Option<CommandIndex>, _source: Option<BoxError>) -> Self {
+        ExecutionFailure {
+            error: kind,
+            command,
+        }
+    }
+    fn with_command_index(self, command: CommandIndex) -> Self {
+        Self {
+            command: Some(command),
+            ..self
+        }
+    }
+    fn kind(&self) -> &ExecutionErrorKind {
+        &self.error
+    }
+    fn command(&self) -> Option<CommandIndex> {
+        self.command
+    }
+    fn source_ref(&self) -> Option<&(dyn Error + 'static)> {
+        None
+    }
 }
 
 #[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize)]

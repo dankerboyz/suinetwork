@@ -6,7 +6,7 @@ use crate::{
     base_types::*,
     committee::{Committee, EpochId, StakeUnit},
     digests::CheckpointContentsDigest,
-    execution_status::{CommandArgumentError, CommandIndex, ExecutionErrorKind},
+    execution_status::{CommandArgumentError, CommandIndex, ExecutionErrorKind, ExecutionFailure},
     messages_checkpoint::CheckpointSequenceNumber,
     object::Owner,
 };
@@ -1157,7 +1157,25 @@ impl std::fmt::Debug for SuiError {
     }
 }
 
-type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// A trait for execution errors that provides common methods for accessing error information and creating new errors.
+pub trait ExecutionErrorTrait:
+    From<ExecutionError> + Debug + std::error::Error + Send + Sync + Sized
+{
+    fn new(kind: ExecutionErrorKind, command: Option<CommandIndex>, source: Option<BoxError>) -> Self;
+    fn with_command_index(self, command: CommandIndex) -> Self;
+    fn kind(&self) -> &ExecutionErrorKind;
+    fn command(&self) -> Option<CommandIndex>;
+    fn source_ref(&self) -> Option<&(dyn std::error::Error + 'static)>;
+
+    fn to_execution_failure(&self) -> ExecutionFailure {
+        ExecutionFailure {
+            error: self.kind().clone(),
+            command: self.command(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct ExecutionError {
@@ -1207,12 +1225,34 @@ impl ExecutionError {
         self.inner.command
     }
 
-    pub fn source(&self) -> &Option<BoxError> {
-        &self.inner.source
-    }
-
     pub fn to_execution_status(&self) -> (ExecutionErrorKind, Option<CommandIndex>) {
         (self.kind().clone(), self.command())
+    }
+}
+
+impl ExecutionErrorTrait for ExecutionError {
+    fn new(kind: ExecutionErrorKind, command: Option<CommandIndex>, source: Option<BoxError>) -> Self {
+        let e = ExecutionError::new(kind, source);
+        if let Some(command) = command {
+            e.with_command_index(command)
+        } else {
+            e
+        }
+    }
+    fn with_command_index(self, command: CommandIndex) -> Self {
+        self.with_command_index(command)
+    }
+
+    fn kind(&self) -> &ExecutionErrorKind {
+        self.kind()
+    }
+
+    fn command(&self) -> Option<CommandIndex> {
+        self.command()
+    }
+
+    fn source_ref(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.inner.source.as_deref().map(|e| e as _)
     }
 }
 

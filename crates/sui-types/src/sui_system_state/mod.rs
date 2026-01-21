@@ -459,8 +459,10 @@ pub struct AdvanceEpochParams {
 #[cfg(msim)]
 pub mod advance_epoch_result_injection {
     use crate::{
-        committee::EpochId, error::ExecutionError, execution::ResultWithTimings,
-        execution_status::ExecutionErrorKind,
+        committee::EpochId,
+        error::ExecutionError,
+        execution::ResultWithTimings,
+        execution_status::{ExecutionErrorKind, ExecutionFailure},
     };
     use std::cell::RefCell;
 
@@ -477,13 +479,16 @@ pub mod advance_epoch_result_injection {
     /// This function is used to modify the result of advance_epoch transaction for testing.
     /// If the override is set, the result will be an execution error, otherwise the original result will be returned.
     pub fn maybe_modify_result(
-        result: ResultWithTimings<(), ExecutionError>,
+        result: ResultWithTimings<(), ExecutionFailure>,
         current_epoch: EpochId,
-    ) -> ResultWithTimings<(), ExecutionError> {
+    ) -> ResultWithTimings<(), ExecutionFailure> {
         if let Some((start, end)) = OVERRIDE.with(|o| *o.borrow()) {
             if current_epoch >= start && current_epoch < end {
                 return Err((
-                    ExecutionError::new(ExecutionErrorKind::FunctionNotFound, None),
+                    ExecutionFailure {
+                        error: ExecutionErrorKind::FunctionNotFound,
+                        command: None,
+                    },
                     vec![],
                 ));
             }
