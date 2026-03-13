@@ -75,6 +75,72 @@ pub struct Normal;
 impl ExecutionMode for Normal {
     type ArgumentUpdates = ();
     type ExecutionResults = ();
+    type Error = ExecutionFailure;
+
+    fn allow_arbitrary_function_calls() -> bool {
+        false
+    }
+
+    fn allow_arbitrary_values() -> bool {
+        false
+    }
+
+    fn skip_conservation_checks() -> bool {
+        false
+    }
+
+    fn packages_are_predefined() -> bool {
+        false
+    }
+
+    fn empty_arguments() -> Self::ArgumentUpdates {}
+
+    fn empty_results() -> Self::ExecutionResults {}
+
+    fn add_argument_update(
+        _resolver: &impl TypeTagResolver,
+        _acc: &mut Self::ArgumentUpdates,
+        _arg: Argument,
+        _new_value: &Value,
+    ) -> Result<(), ExecutionError> {
+        Ok(())
+    }
+
+    fn finish_command(
+        _resolver: &impl TypeTagResolver,
+        _acc: &mut Self::ExecutionResults,
+        _argument_updates: Self::ArgumentUpdates,
+        _command_result: &[Value],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    const TRACK_EXECUTION: bool = false;
+
+    fn add_argument_update_v2(
+        _acc: &mut Self::ArgumentUpdates,
+        _arg: Argument,
+        _bytes: Vec<u8>,
+        _type_: TypeTag,
+    ) -> Result<(), Self::Error> {
+        invariant_violation!("should not be called");
+    }
+
+    fn finish_command_v2(
+        _acc: &mut Self::ExecutionResults,
+        _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
+        _command_result: Vec<(Vec<u8>, TypeTag)>,
+    ) -> Result<(), Self::Error> {
+        invariant_violation!("should not be called");
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct FullNode;
+
+impl ExecutionMode for FullNode {
+    type ArgumentUpdates = ();
+    type ExecutionResults = ();
     type Error = ExecutionError;
 
     fn allow_arbitrary_function_calls() -> bool {
@@ -171,7 +237,7 @@ where
         _acc: &mut Self::ArgumentUpdates,
         _arg: Argument,
         _new_value: &Value,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), ExecutionError> {
         Ok(())
     }
 

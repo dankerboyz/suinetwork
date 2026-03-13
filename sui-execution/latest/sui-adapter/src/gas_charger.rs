@@ -12,6 +12,7 @@ pub mod checked {
     use either::Either;
     use sui_protocol_config::ProtocolConfig;
     use sui_types::deny_list_v2::CONFIG_SETTING_DYNAMIC_FIELD_SIZE_FOR_GAS;
+    use sui_types::error::ExecutionErrorTrait;
     use sui_types::gas::{GasCostSummary, SuiGasStatus, deduct_gas};
     use sui_types::gas_model::gas_predicates::{
         charge_upgrades, dont_charge_budget_on_storage_oog,
@@ -26,7 +27,6 @@ pub mod checked {
         object::Data,
     };
     use tracing::trace;
-    use sui_types::error::ExecutionErrorTrait;
 
     /// Tracks all gas operations for a single transaction.
     /// This is the main entry point for gas accounting.

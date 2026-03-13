@@ -1163,7 +1163,11 @@ pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub trait ExecutionErrorTrait:
     From<ExecutionError> + Debug + std::error::Error + Send + Sync + Sized
 {
-    fn new(kind: ExecutionErrorKind, command: Option<CommandIndex>, source: Option<BoxError>) -> Self;
+    fn new(
+        kind: ExecutionErrorKind,
+        command: Option<CommandIndex>,
+        source: Option<BoxError>,
+    ) -> Self;
     fn with_command_index(self, command: CommandIndex) -> Self;
     fn kind(&self) -> &ExecutionErrorKind;
     fn command(&self) -> Option<CommandIndex>;
@@ -1225,13 +1229,21 @@ impl ExecutionError {
         self.inner.command
     }
 
+    pub fn source(&self) -> &Option<BoxError> {
+        &self.inner.source
+    }
+
     pub fn to_execution_status(&self) -> (ExecutionErrorKind, Option<CommandIndex>) {
         (self.kind().clone(), self.command())
     }
 }
 
 impl ExecutionErrorTrait for ExecutionError {
-    fn new(kind: ExecutionErrorKind, command: Option<CommandIndex>, source: Option<BoxError>) -> Self {
+    fn new(
+        kind: ExecutionErrorKind,
+        command: Option<CommandIndex>,
+        source: Option<BoxError>,
+    ) -> Self {
         let e = ExecutionError::new(kind, source);
         if let Some(command) = command {
             e.with_command_index(command)
@@ -1271,6 +1283,18 @@ impl std::error::Error for ExecutionError {
 impl From<ExecutionErrorKind> for ExecutionError {
     fn from(kind: ExecutionErrorKind) -> Self {
         Self::from_kind(kind)
+    }
+}
+
+impl From<ExecutionFailure> for ExecutionError {
+    fn from(value: ExecutionFailure) -> Self {
+        let ExecutionFailure { error, command } = value;
+        let err = ExecutionError::from_kind(error);
+        if let Some(command) = command {
+            err.with_command_index(command)
+        } else {
+            err
+        }
     }
 }
 

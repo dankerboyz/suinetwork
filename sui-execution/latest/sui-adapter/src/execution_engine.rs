@@ -229,7 +229,7 @@ mod checked {
                 _ => (),
             };
 
-            let ExecutionFailure {error, command} = error.to_execution_failure();
+            let ExecutionFailure { error, command } = error.to_execution_failure();
             ExecutionStatus::new_failure(error, command)
         } else {
             ExecutionStatus::Success
@@ -300,9 +300,7 @@ mod checked {
             0,
         );
         let mut gas_charger = GasCharger::new_unmetered(tx_context.borrow().digest());
-        programmable_transactions::execution::execute::<
-            execution_mode::Genesis<ExecutionError>,
-        >(
+        programmable_transactions::execution::execute::<execution_mode::Genesis<ExecutionError>>(
             protocol_config,
             metrics,
             move_vm,
@@ -718,9 +716,7 @@ mod checked {
                 .map_err(|(e, timings)| (e, timings))
             }
             TransactionKind::ProgrammableSystemTransaction(pt) => {
-                programmable_transactions::execution::execute::<
-                    execution_mode::System<Mode::Error>,
-                >(
+                programmable_transactions::execution::execute::<execution_mode::System<Mode::Error>>(
                     protocol_config,
                     metrics,
                     move_vm,
@@ -731,8 +727,7 @@ mod checked {
                     None,
                     pt,
                     trace_builder_opt,
-                )
-                ?;
+                )?;
                 Ok((Mode::empty_results(), vec![]))
             }
             TransactionKind::EndOfEpochTransaction(txns) => {
@@ -1028,17 +1023,17 @@ mod checked {
         let advance_epoch_pt = construct_advance_epoch_pt(builder, &params)?;
         let result =
             programmable_transactions::execution::execute::<execution_mode::System<Mode::Error>>(
-            protocol_config,
-            metrics.clone(),
-            move_vm,
-            temporary_store,
-            store.as_backing_package_store(),
-            tx_ctx.clone(),
-            gas_charger,
-            None,
-            advance_epoch_pt,
-            trace_builder_opt,
-        );
+                protocol_config,
+                metrics.clone(),
+                move_vm,
+                temporary_store,
+                store.as_backing_package_store(),
+                tx_ctx.clone(),
+                gas_charger,
+                None,
+                advance_epoch_pt,
+                trace_builder_opt,
+            );
 
         #[cfg(msim)]
         let result = maybe_modify_result(result, change_epoch.epoch);

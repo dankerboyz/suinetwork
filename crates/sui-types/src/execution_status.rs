@@ -48,7 +48,11 @@ impl Display for ExecutionFailure {
 }
 
 impl ExecutionErrorTrait for ExecutionFailure {
-    fn new(kind: ExecutionErrorKind, command: Option<CommandIndex>, _source: Option<BoxError>) -> Self {
+    fn new(
+        kind: ExecutionErrorKind,
+        command: Option<CommandIndex>,
+        _source: Option<BoxError>,
+    ) -> Self {
         ExecutionFailure {
             error: kind,
             command,
