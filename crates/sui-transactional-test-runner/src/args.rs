@@ -119,8 +119,8 @@ pub struct TransferObjectCommand {
     pub sender: Option<String>,
     #[clap(long = "gas-budget")]
     pub gas_budget: Option<u64>,
-    #[clap(long = "address-balance-gas")]
-    pub address_balance_gas: bool,
+    #[clap(long = "gas-payment", value_parser = parse_gas_payment_list)]
+    pub gas_payment: Option<GasPaymentList>,
     #[clap(long = "gas-price")]
     pub gas_price: Option<u64>,
 }
@@ -139,12 +139,10 @@ pub struct ProgrammableTransactionCommand {
     pub sponsor: Option<String>,
     #[clap(long = "gas-budget")]
     pub gas_budget: Option<u64>,
-    #[clap(long = "address-balance-gas")]
-    pub address_balance_gas: bool,
     #[clap(long = "gas-price")]
     pub gas_price: Option<u64>,
-    #[clap(long = "gas-payment", value_parser = parse_fake_id)]
-    pub gas_payment: Option<Vec<FakeID>>,
+    #[clap(long = "gas-payment", value_parser = parse_gas_payment_list)]
+    pub gas_payment: Option<GasPaymentList>,
     #[clap(long = "dev-inspect")]
     pub dev_inspect: bool,
     #[clap(long = "dry-run")]
@@ -172,8 +170,8 @@ pub struct UpgradePackageCommand {
     pub sender: String,
     #[clap(long = "gas-budget")]
     pub gas_budget: Option<u64>,
-    #[clap(long = "address-balance-gas")]
-    pub address_balance_gas: bool,
+    #[clap(long = "gas-payment", value_parser = parse_gas_payment_list)]
+    pub gas_payment: Option<GasPaymentList>,
     #[clap(long = "dry-run")]
     pub dry_run: bool,
     #[clap(long = "syntax")]
@@ -877,4 +875,76 @@ fn parse_policy(x: &str) -> anyhow::Result<u8> {
             "Invalid upgrade policy {x}. Policy must be one of 'compatible', 'additive', or 'dep_only'"
         ),
     })
+}
+
+#[derive(Clone, Debug)]
+pub enum GasPaymentSpec {
+    Object(FakeID),
+    CoinReservation(u64),
+}
+
+#[derive(Clone, Debug)]
+pub struct GasPaymentList(pub Vec<GasPaymentSpec>);
+
+/// Parse a gas payment list in the format: [object(1,0), coin_reservation(1000)]
+/// An empty list [] indicates address balance gas payment.
+pub fn parse_gas_payment_list(s: &str) -> anyhow::Result<GasPaymentList> {
+    let s = s.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        bail!(
+            "Gas payment list must be enclosed in brackets, e.g. [object(1,0), coin_reservation(1000)]"
+        );
+    }
+
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(GasPaymentList(vec![]));
+    }
+
+    let mut result = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                let item = inner[start..i].trim();
+                result.push(parse_gas_payment_item(item)?);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+
+    // Parse the last item
+    let item = inner[start..].trim();
+    if !item.is_empty() {
+        result.push(parse_gas_payment_item(item)?);
+    }
+
+    Ok(GasPaymentList(result))
+}
+
+fn parse_gas_payment_item(s: &str) -> anyhow::Result<GasPaymentSpec> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("object(") {
+        let rest = rest
+            .strip_suffix(')')
+            .ok_or_else(|| anyhow::anyhow!("Missing closing paren in object(...)"))?;
+        let fake_id = parse_fake_id(rest)?;
+        Ok(GasPaymentSpec::Object(fake_id))
+    } else if let Some(rest) = s.strip_prefix("coin_reservation(") {
+        let rest = rest
+            .strip_suffix(')')
+            .ok_or_else(|| anyhow::anyhow!("Missing closing paren in coin_reservation(...)"))?;
+        let (amount, _) = parse_u64(rest.trim())?;
+        Ok(GasPaymentSpec::CoinReservation(amount))
+    } else {
+        bail!(
+            "Unknown gas payment item: '{}'. Expected object(...) or coin_reservation(...)",
+            s
+        )
+    }
 }
