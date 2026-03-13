@@ -66,7 +66,7 @@ pub trait ExecutionMode {
         acc: &mut Self::ExecutionResults,
         argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
         command_result: Vec<(Vec<u8>, TypeTag)>,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), ExecutionError>;
 }
 
 #[derive(Copy, Clone)]
@@ -130,7 +130,7 @@ impl ExecutionMode for Normal {
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
         _command_result: Vec<(Vec<u8>, TypeTag)>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), ExecutionError> {
         invariant_violation!("should not be called");
     }
 }
@@ -196,21 +196,18 @@ impl ExecutionMode for FullNode {
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
         _command_result: Vec<(Vec<u8>, TypeTag)>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), ExecutionError> {
         invariant_violation!("should not be called");
     }
 }
 
 #[derive(Copy, Clone)]
-pub struct Genesis<E = ExecutionFailure>(PhantomData<fn() -> E>);
+pub struct Genesis;
 
-impl<E> ExecutionMode for Genesis<E>
-where
-    E: ExecutionErrorTrait,
-{
+impl ExecutionMode for Genesis {
     type ArgumentUpdates = ();
     type ExecutionResults = ();
-    type Error = E;
+    type Error = ExecutionError;
 
     fn allow_arbitrary_function_calls() -> bool {
         true
@@ -265,7 +262,7 @@ where
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
         _command_result: Vec<(Vec<u8>, TypeTag)>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), ExecutionError> {
         invariant_violation!("should not be called");
     }
 }
@@ -340,7 +337,7 @@ where
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
         _command_result: Vec<(Vec<u8>, TypeTag)>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), ExecutionError> {
         invariant_violation!("should not be called");
     }
 }

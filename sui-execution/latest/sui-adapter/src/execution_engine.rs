@@ -86,6 +86,7 @@ mod checked {
         sui_system_state::{ADVANCE_EPOCH_FUNCTION_NAME, SUI_SYSTEM_MODULE_NAME},
     };
 
+    #[allow(clippy::type_complexity)]
     #[instrument(name = "tx_execute_to_effects", level = "debug", skip_all)]
     pub fn execute_transaction_to_effects<Mode: ExecutionMode>(
         store: &dyn BackingStore,
@@ -300,7 +301,7 @@ mod checked {
             0,
         );
         let mut gas_charger = GasCharger::new_unmetered(tx_context.borrow().digest());
-        programmable_transactions::execution::execute::<execution_mode::Genesis<ExecutionError>>(
+        programmable_transactions::execution::execute::<execution_mode::Genesis>(
             protocol_config,
             metrics,
             move_vm,
@@ -358,9 +359,10 @@ mod checked {
                         Mode::ExecutionResults,
                         Mode::Error,
                     > = match execution_params {
-                        ExecutionOrEarlyError::Err(early_execution_error) => {
-                            Err((Mode::Error::new(early_execution_error, None, None), vec![]))
-                        }
+                        ExecutionOrEarlyError::Err(early_execution_error) => Err((
+                            ExecutionError::from_kind(early_execution_error).into(),
+                            vec![],
+                        )),
                         ExecutionOrEarlyError::Ok(()) => execution_loop::<Mode>(
                             store,
                             temporary_store,
@@ -713,7 +715,6 @@ mod checked {
                     pt,
                     trace_builder_opt,
                 )
-                .map_err(|(e, timings)| (e, timings))
             }
             TransactionKind::ProgrammableSystemTransaction(pt) => {
                 programmable_transactions::execution::execute::<execution_mode::System<Mode::Error>>(

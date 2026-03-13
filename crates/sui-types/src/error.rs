@@ -1163,11 +1163,6 @@ pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub trait ExecutionErrorTrait:
     From<ExecutionError> + Debug + std::error::Error + Send + Sync + Sized
 {
-    fn new(
-        kind: ExecutionErrorKind,
-        command: Option<CommandIndex>,
-        source: Option<BoxError>,
-    ) -> Self;
     fn with_command_index(self, command: CommandIndex) -> Self;
     fn kind(&self) -> &ExecutionErrorKind;
     fn command(&self) -> Option<CommandIndex>;
@@ -1239,18 +1234,6 @@ impl ExecutionError {
 }
 
 impl ExecutionErrorTrait for ExecutionError {
-    fn new(
-        kind: ExecutionErrorKind,
-        command: Option<CommandIndex>,
-        source: Option<BoxError>,
-    ) -> Self {
-        let e = ExecutionError::new(kind, source);
-        if let Some(command) = command {
-            e.with_command_index(command)
-        } else {
-            e
-        }
-    }
     fn with_command_index(self, command: CommandIndex) -> Self {
         self.with_command_index(command)
     }

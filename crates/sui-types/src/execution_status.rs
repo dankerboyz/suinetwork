@@ -3,7 +3,7 @@
 
 use crate::ObjectID;
 use crate::base_types::SuiAddress;
-use crate::error::{BoxError, ExecutionError, ExecutionErrorTrait};
+use crate::error::{ExecutionError, ExecutionErrorTrait};
 use move_binary_format::file_format::{CodeOffset, TypeParameterIndex};
 use move_core_types::language_storage::ModuleId;
 use serde::{Deserialize, Serialize};
@@ -48,16 +48,6 @@ impl Display for ExecutionFailure {
 }
 
 impl ExecutionErrorTrait for ExecutionFailure {
-    fn new(
-        kind: ExecutionErrorKind,
-        command: Option<CommandIndex>,
-        _source: Option<BoxError>,
-    ) -> Self {
-        ExecutionFailure {
-            error: kind,
-            command,
-        }
-    }
     fn with_command_index(self, command: CommandIndex) -> Self {
         Self {
             command: Some(command),

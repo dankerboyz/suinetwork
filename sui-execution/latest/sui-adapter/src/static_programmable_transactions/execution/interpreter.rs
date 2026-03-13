@@ -380,17 +380,7 @@ fn execute_command<Mode: ExecutionMode>(
     if Mode::TRACK_EXECUTION {
         let argument_updates = context.argument_updates(args_to_update)?;
         let command_result = context.tracked_results(&result, &result_type)?;
-        Mode::finish_command_v2(mode_results, argument_updates, command_result).map_err(|e| {
-            let e = ExecutionError::new_with_source(
-                ExecutionErrorKind::InvariantViolation,
-                format!("mode failed to finish command: {e}"),
-            );
-            if let Some(command_index) = e.command() {
-                e.with_command_index(command_index)
-            } else {
-                e
-            }
-        })?;
+        Mode::finish_command_v2(mode_results, argument_updates, command_result)?;
     }
     assert_invariant!(
         result.len() == drop_values.len(),

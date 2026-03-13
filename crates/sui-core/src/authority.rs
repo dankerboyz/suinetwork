@@ -1957,7 +1957,7 @@ impl AuthorityState {
 
         #[allow(unused_mut)]
         let (inner_temp_store, _, mut effects, timings, execution_error_opt) =
-            if self.is_fullnode(&epoch_store) {
+            if self.is_fullnode(epoch_store) {
                 epoch_store
                     .executor()
                     .execute_transaction_to_effects_for_fullnode(
@@ -2325,7 +2325,7 @@ impl AuthorityState {
             None => ExecutionOrEarlyError::Ok(()),
         };
         let (inner_temp_store, _, effects, _timings, execution_error) =
-            if self.is_fullnode(&epoch_store) {
+            if self.is_fullnode(epoch_store) {
                 executor.execute_transaction_to_effects_for_fullnode(
                     self.get_backing_store().as_ref(),
                     protocol_config,

@@ -103,13 +103,7 @@ impl executor::Executor for Executor {
                 execution_params,
                 trace_builder_opt,
             );
-        (
-            store_out,
-            gas_status_out,
-            effects,
-            timings,
-            result.map_err(ExecutionFailure::from),
-        )
+        (store_out, gas_status_out, effects, timings, result)
     }
 
     fn execute_transaction_to_effects_for_fullnode(
