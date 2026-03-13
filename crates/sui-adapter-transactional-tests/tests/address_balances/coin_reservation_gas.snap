@@ -1,0 +1,144 @@
+---
+source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
+---
+processed 15 tasks
+
+init:
+A: object(0,0), B: object(0,1)
+
+task 1, lines 11-13:
+//# view-object 0,0
+Owner: Account Address ( A )
+Version: 1
+Contents: sui::coin::Coin<sui::sui::SUI> {
+    id: sui::object::UID {
+        id: sui::object::ID {
+            bytes: fake(0,0),
+        },
+    },
+    balance: sui::balance::Balance<sui::sui::SUI> {
+        value: 300000000000000u64,
+    },
+}
+
+task 2, lines 14-17:
+//# programmable --sender A --inputs 50000000000 @A
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> 1: sui::coin::into_balance<sui::sui::SUI>(Result(0));
+//> 2: sui::balance::send_funds<sui::sui::SUI>(Result(1), Input(1));
+mutated: object(0,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Merge)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 0, non_refundable_storage_fee: 0
+
+task 3, lines 19-24:
+//# create-checkpoint
+Checkpoint created: 1
+
+task 4, lines 26-28:
+//# programmable --sender A --gas-payment [object(0,0),coin_reservation(1000000000)]
+// View gas coin after - should now contain value from coin plus reservation
+mutated: object(0,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 978120, non_refundable_storage_fee: 9880
+
+task 5, lines 29-33:
+//# view-object 0,0
+Owner: Account Address ( A )
+Version: 3
+Contents: sui::coin::Coin<sui::sui::SUI> {
+    id: sui::object::UID {
+        id: sui::object::ID {
+            bytes: fake(0,0),
+        },
+    },
+    balance: sui::balance::Balance<sui::sui::SUI> {
+        value: 299950997002120u64,
+    },
+}
+
+task 6, lines 35-42:
+//# programmable --sender A --gas-payment [object(0,0),coin_reservation(500000000)] --inputs 100000 @B
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> TransferObjects([Result(0)], Input(1))
+// ============================================================================
+// TEST 3: Merge into Gas when using coin reservation
+// First create a coin to merge
+// ============================================================================
+created: object(6,0)
+mutated: object(0,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
+gas summary: computation_cost: 1000000, storage_cost: 1976000,  storage_rebate: 978120, non_refundable_storage_fee: 9880
+
+task 7, lines 44-49:
+//# programmable --sender A --inputs 200000 @A
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> TransferObjects([Result(0)], Input(1))
+// Now use coin reservation gas and merge that coin back into Gas
+// The new coin is object(7,0) from the previous tx
+created: object(7,0)
+mutated: object(0,0)
+gas summary: computation_cost: 1000000, storage_cost: 1976000,  storage_rebate: 978120, non_refundable_storage_fee: 9880
+
+task 8, lines 50-53:
+//# programmable --sender A --gas-payment [object(0,0),coin_reservation(500000000)] --inputs object(7,0)
+//> MergeCoins(Gas, [Input(0)])
+// View gas coin - should have merged value
+mutated: object(0,0)
+deleted: object(7,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 1956240, non_refundable_storage_fee: 19760
+
+task 9, lines 54-60:
+//# view-object 0,0
+Owner: Account Address ( A )
+Version: 6
+Contents: sui::coin::Coin<sui::sui::SUI> {
+    id: sui::object::UID {
+        id: sui::object::ID {
+            bytes: fake(0,0),
+        },
+    },
+    balance: sui::balance::Balance<sui::sui::SUI> {
+        value: 299951992874600u64,
+    },
+}
+
+task 10, lines 61-64:
+//# programmable --sender A --inputs 3000000000 @A
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> 1: sui::coin::into_balance<sui::sui::SUI>(Result(0));
+//> 2: sui::balance::send_funds<sui::sui::SUI>(Result(1), Input(1));
+mutated: object(0,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Merge)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 978120, non_refundable_storage_fee: 9880
+
+task 11, lines 66-68:
+//# create-checkpoint
+Checkpoint created: 2
+
+task 12, lines 69-76:
+//# programmable --sender A --gas-payment [coin_reservation(6000000000)] --inputs @B
+//> TransferObjects([Gas], Input(0))
+// ============================================================================
+// TEST 5: Coin reservation only (no real coin objects)
+// ============================================================================
+// A no longer has a gas coin, use pure coin reservation
+created: object(12,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 0, non_refundable_storage_fee: 0
+
+task 13, lines 77-81:
+//# programmable --sender A --gas-payment [coin_reservation(6000000000)]
+// ============================================================================
+// TEST 6: Multiple coin reservations
+// ============================================================================
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
+gas summary: computation_cost: 1000000, storage_cost: 0,  storage_rebate: 0, non_refundable_storage_fee: 0
+
+task 14, lines 83-85:
+//# programmable --sender A --gas-payment [coin_reservation(3000000000),coin_reservation(3000000000)] --inputs 1000 @B
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> TransferObjects([Result(0)], Input(1))
+created: object(14,0)
+accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 0, non_refundable_storage_fee: 0
