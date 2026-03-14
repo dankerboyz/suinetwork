@@ -458,11 +458,10 @@ pub struct AdvanceEpochParams {
 
 #[cfg(msim)]
 pub mod advance_epoch_result_injection {
+    use crate::error::ExecutionErrorTrait;
     use crate::{
-        committee::EpochId,
-        error::ExecutionError,
-        execution::ResultWithTimings,
-        execution_status::{ExecutionErrorKind, ExecutionFailure},
+        committee::EpochId, error::ExecutionError, execution::ResultWithTimings,
+        execution_status::ExecutionErrorKind,
     };
     use std::cell::RefCell;
 
@@ -479,16 +478,30 @@ pub mod advance_epoch_result_injection {
     /// This function is used to modify the result of advance_epoch transaction for testing.
     /// If the override is set, the result will be an execution error, otherwise the original result will be returned.
     pub fn maybe_modify_result(
-        result: ResultWithTimings<(), ExecutionFailure>,
+        result: ResultWithTimings<(), ExecutionError>,
         current_epoch: EpochId,
-    ) -> ResultWithTimings<(), ExecutionFailure> {
+    ) -> ResultWithTimings<(), ExecutionError> {
         if let Some((start, end)) = OVERRIDE.with(|o| *o.borrow()) {
             if current_epoch >= start && current_epoch < end {
                 return Err((
-                    ExecutionFailure {
-                        error: ExecutionErrorKind::FunctionNotFound,
-                        command: None,
-                    },
+                    ExecutionError::new(ExecutionErrorKind::FunctionNotFound, None),
+                    vec![],
+                ));
+            }
+        }
+        result
+    }
+
+    /// This function is used to modify the result of advance_epoch transaction for testing.
+    /// If the override is set, the result will be an execution error, otherwise the original result will be returned.
+    pub fn maybe_modify_result_for<E: ExecutionErrorTrait>(
+        result: ResultWithTimings<(), E>,
+        current_epoch: EpochId,
+    ) -> ResultWithTimings<(), E> {
+        if let Some((start, end)) = OVERRIDE.with(|o| *o.borrow()) {
+            if current_epoch >= start && current_epoch < end {
+                return Err((
+                    ExecutionError::new(ExecutionErrorKind::FunctionNotFound, None).into(),
                     vec![],
                 ));
             }
