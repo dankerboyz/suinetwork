@@ -4996,6 +4996,8 @@ impl ProtocolConfig {
 
     pub fn enable_coin_reservation_for_testing(&mut self) {
         self.feature_flags.enable_coin_reservation_obj_refs = true;
+        self.feature_flags
+            .convert_withdrawal_compatibility_ptb_arguments = true;
     }
 
     pub fn create_root_accumulator_object_for_testing(&mut self) {
@@ -5012,6 +5014,8 @@ impl ProtocolConfig {
         self.feature_flags.enable_address_balance_gas_payments = true;
         self.feature_flags.address_balance_gas_check_rgp_at_signing = true;
         self.feature_flags.address_balance_gas_reject_gas_coin_arg = true;
+        // Use latest executor (v4) which has full address balance support
+        self.execution_version = Some(4);
     }
 
     pub fn disable_address_balance_gas_payments_for_testing(&mut self) {

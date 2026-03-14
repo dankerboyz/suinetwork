@@ -10,8 +10,10 @@ pub mod checked {
     use crate::sui_types::gas::SuiGasStatusAPI;
     use crate::temporary_store::TemporaryStore;
     use either::Either;
+    use indexmap::IndexMap;
     use sui_protocol_config::ProtocolConfig;
     use sui_types::deny_list_v2::CONFIG_SETTING_DYNAMIC_FIELD_SIZE_FOR_GAS;
+    use sui_types::digests::TransactionDigest;
     use sui_types::gas::{GasCostSummary, SuiGasStatus, deduct_gas};
     use sui_types::gas_model::gas_predicates::{
         charge_upgrades, dont_charge_budget_on_storage_oog,
@@ -19,7 +21,6 @@ pub mod checked {
     use sui_types::{
         accumulator_event::AccumulatorEvent,
         base_types::{ObjectID, ObjectRef, SuiAddress},
-        digests::TransactionDigest,
         error::ExecutionError,
         gas_model::tables::GasStatus,
         is_system_package,
@@ -39,46 +40,81 @@ pub mod checked {
     pub struct GasCharger {
         tx_digest: TransactionDigest,
         gas_model_version: u64,
-        payment_method: PaymentMethod,
-        // this is the first gas coin in `gas_coins` and the one that all others will
-        // be smashed into. It can be None for system transactions when `gas_coins` is empty.
-        smashed_gas_coin: Option<ObjectID>,
-        //smashed_gas_coin_bud
+        payment: PaymentMetadata,
         gas_status: SuiGasStatus,
     }
 
     #[derive(Debug)]
-    pub enum PaymentMethod {
+    enum PaymentMetadata {
         Unmetered,
-        Coins(Vec<ObjectRef>),
+        Smash(SmashMetadata),
+    }
+
+    #[derive(Debug)]
+    struct SmashMetadata {
+        gas_charge_location: PaymentLocation,
+        total_smashed: u64,
+        methods: Vec<PaymentMethod>,
+    }
+
+    #[derive(Debug)]
+    pub struct PaymentKind(PaymentKind_);
+
+    #[derive(Debug)]
+    enum PaymentKind_ {
+        Unmetered,
+        /// A non-empty vector of gas coins or address balance withdrawals. The payments are
+        /// "smashed" into the first location in the vector.
+        Smash(Vec<PaymentMethod>),
+    }
+
+    #[derive(Debug)]
+    pub enum PaymentMethod {
+        Coin(ObjectRef),
+        AddressBalance(SuiAddress, /* withdrawal reservation */ u64),
+    }
+
+    #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+    pub enum PaymentLocation {
+        Coin(ObjectID),
         AddressBalance(SuiAddress),
     }
 
-    impl PaymentMethod {
-        pub fn is_unmetered(&self) -> bool {
-            matches!(self, PaymentMethod::Unmetered)
-        }
-        pub fn is_address_balance(&self) -> bool {
-            matches!(self, PaymentMethod::AddressBalance(_))
-        }
-        pub fn is_coins(&self) -> bool {
-            matches!(self, PaymentMethod::Coins(_))
-        }
+    #[derive(Debug, Clone, Copy)]
+    pub struct GasPayment {
+        /// The location of the gas payment (coin or address balance), which also serves as the
+        /// target for smashed gas payments.
+        pub location: PaymentLocation,
+        /// The total amount available for gas payment after smashing
+        pub amount: u64,
     }
 
     impl GasCharger {
         pub fn new(
             tx_digest: TransactionDigest,
-            payment_method: PaymentMethod,
+            payment_kind: PaymentKind,
             gas_status: SuiGasStatus,
+            temporary_store: &mut TemporaryStore<'_>,
             protocol_config: &ProtocolConfig,
         ) -> Self {
             let gas_model_version = protocol_config.gas_model_version();
+            let payment = match payment_kind.0 {
+                PaymentKind_::Unmetered => PaymentMetadata::Unmetered,
+                PaymentKind_::Smash(payment_methods) => {
+                    let mut metadata = SmashMetadata {
+                        // dummy value set below in smash_gas
+                        total_smashed: 0,
+                        gas_charge_location: payment_methods[0].location(),
+                        methods: payment_methods,
+                    };
+                    metadata.smash_gas(&tx_digest, temporary_store);
+                    PaymentMetadata::Smash(metadata)
+                }
+            };
             Self {
                 tx_digest,
                 gas_model_version,
-                payment_method,
-                smashed_gas_coin: None,
+                payment,
                 gas_status,
             }
         }
@@ -87,27 +123,47 @@ pub mod checked {
             Self {
                 tx_digest,
                 gas_model_version: 6, // pick any of the latest, it should not matter
-                payment_method: PaymentMethod::Unmetered,
-                smashed_gas_coin: None,
+                payment: PaymentMetadata::Unmetered,
                 gas_status: SuiGasStatus::new_unmetered(),
             }
         }
 
         // TODO: there is only one caller to this function that should not exist otherwise.
         //       Explore way to remove it.
-        pub(crate) fn gas_coins(&self) -> impl Iterator<Item = &'_ ObjectRef> {
-            match &self.payment_method {
-                PaymentMethod::Coins(gas_coins) => Either::Left(gas_coins.iter()),
-                PaymentMethod::AddressBalance(_) | PaymentMethod::Unmetered => {
-                    Either::Right(std::iter::empty())
-                }
+        pub(crate) fn used_coins(&self) -> impl Iterator<Item = &'_ ObjectRef> {
+            match &self.payment {
+                PaymentMetadata::Unmetered => Either::Left(std::iter::empty()),
+                PaymentMetadata::Smash(metadata) => Either::Right(metadata.used_coins()),
             }
         }
 
-        // Return the logical gas coin for this transactions or None if no gas coin was present
-        // (system transactions).
-        pub fn gas_coin(&self) -> Option<ObjectID> {
-            self.smashed_gas_coin
+        // Override the gas payment location for smashing
+        pub fn override_gas_charge_location(
+            &mut self,
+            location: PaymentLocation,
+        ) -> Result<(), ExecutionError> {
+            if let PaymentMetadata::Smash(metadata) = &mut self.payment {
+                metadata.gas_charge_location = location;
+                Ok(())
+            } else {
+                invariant_violation!("Can only override gas charge location in the smash-gas case")
+            }
+        }
+
+        /// Return the amount available at the given input payment location.
+        /// For unmetered, this is None.
+        /// For smashed gas payments, this is the payment location and the total amount smashed.
+        /// This information feels a bit brittle but should be used only by PTB execution.
+        /// This might also differ from the final charge location, if override_gas_charge_location
+        /// is used.
+        pub fn gas_payment_amount(&self) -> Option<GasPayment> {
+            match &self.payment {
+                PaymentMetadata::Unmetered => None,
+                PaymentMetadata::Smash(metadata) => Some(GasPayment {
+                    location: metadata.smash_target().location(),
+                    amount: metadata.total_smashed,
+                }),
+            }
         }
 
         pub fn gas_budget(&self) -> u64 {
@@ -151,77 +207,13 @@ pub mod checked {
         // This function panics if errors are found while operation on the gas coins.
         // Transaction and certificate input checks must have insured that all gas coins
         // are correct.
-        pub fn smash_gas(&mut self, temporary_store: &mut TemporaryStore<'_>) {
-            if let PaymentMethod::Coins(gas_coins) = &mut self.payment_method {
-                let gas_coin_count = gas_coins.len();
-                if gas_coin_count == 0 || (gas_coin_count == 1 && gas_coins[0].0 == ObjectID::ZERO)
-                {
-                    return; // self.smashed_gas_coin is None
+        fn smash_gas(&mut self, temporary_store: &mut TemporaryStore<'_>) {
+            match &mut self.payment {
+                // nothing to smash
+                PaymentMetadata::Unmetered => (),
+                PaymentMetadata::Smash(smash_metadata) => {
+                    smash_metadata.smash_gas(&self.tx_digest, temporary_store);
                 }
-                // set the first coin to be the transaction only gas coin.
-                // All others will be smashed into this one.
-                let gas_coin_id = gas_coins[0].0;
-                self.smashed_gas_coin = Some(gas_coin_id);
-                if gas_coin_count == 1 {
-                    return;
-                }
-
-                // sum the value of all gas coins
-                let new_balance = gas_coins
-                    .iter()
-                    .map(|obj_ref| {
-                        let obj = temporary_store.objects().get(&obj_ref.0).unwrap();
-                        let Data::Move(move_obj) = &obj.data else {
-                            return Err(ExecutionError::invariant_violation(
-                                "Provided non-gas coin object as input for gas!",
-                            ));
-                        };
-                        if !move_obj.type_().is_gas_coin() {
-                            return Err(ExecutionError::invariant_violation(
-                                "Provided non-gas coin object as input for gas!",
-                            ));
-                        }
-                        Ok(move_obj.get_coin_value_unsafe())
-                    })
-                    .collect::<Result<Vec<u64>, ExecutionError>>()
-                    // transaction and certificate input checks must have insured that all gas coins
-                    // are valid
-                    .unwrap_or_else(|_| {
-                        panic!(
-                            "Invariant violation: non-gas coin object as input for gas in txn {}",
-                            self.tx_digest
-                        )
-                    })
-                    .iter()
-                    .sum();
-                let mut primary_gas_object = temporary_store
-                    .objects()
-                    .get(&gas_coin_id)
-                    // unwrap should be safe because we checked that this exists in `self.objects()` above
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "Invariant violation: gas coin not found in store in txn {}",
-                            self.tx_digest
-                        )
-                    })
-                    .clone();
-                // delete all gas objects except the primary_gas_object
-                for (id, _version, _digest) in &gas_coins[1..] {
-                    debug_assert_ne!(*id, primary_gas_object.id());
-                    temporary_store.delete_input_object(id);
-                }
-                primary_gas_object
-                    .data
-                    .try_as_move_mut()
-                    // unwrap should be safe because we checked that the primary gas object was a coin object above.
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "Invariant violation: invalid coin object in txn {}",
-                            self.tx_digest
-                        )
-                    })
-                    .set_coin_value_unsafe(new_balance);
-                temporary_store.mutate_input_object(primary_gas_object);
             }
         }
 
@@ -319,7 +311,7 @@ pub mod checked {
             debug_assert!(self.gas_status.storage_rebate() == 0);
             debug_assert!(self.gas_status.storage_gas_units() == 0);
 
-            if self.smashed_gas_coin.is_some() || self.payment_method.is_address_balance() {
+            if !matches!(&self.payment, PaymentMetadata::Unmetered) {
                 // bucketize computation cost
                 let is_move_abort = execution_result
                     .as_ref()
@@ -348,13 +340,16 @@ pub mod checked {
             temporary_store.ensure_active_inputs_mutated();
             temporary_store.collect_storage_and_rebate(self);
 
-            if self.smashed_gas_coin.is_some() {
+            let gas_payment_location = match &self.payment {
+                PaymentMetadata::Unmetered => {
+                    // unmetered, nothing to charge
+                    return GasCostSummary::default();
+                }
+                PaymentMetadata::Smash(metadata) => metadata.gas_charge_location,
+            };
+            if let PaymentLocation::Coin(_) = gas_payment_location {
                 #[skip_checked_arithmetic]
                 trace!(target: "replay_gas_info", "Gas smashing has occurred for this transaction");
-            }
-
-            if self.payment_method.is_unmetered() {
-                return GasCostSummary::default();
             }
 
             if execution_result
@@ -367,7 +362,7 @@ pub mod checked {
                     )
                 })
                 .unwrap_or(false)
-                && self.payment_method.is_address_balance() {
+                && let PaymentLocation::AddressBalance(_) = gas_payment_location {
                     // If we don't have enough balance to withdraw, don't charge for gas
                     // TODO: consider charging gas if we have enough to reserve but not enough to cover all withdraws
                     return GasCostSummary::default();
@@ -377,38 +372,32 @@ pub mod checked {
             let cost_summary = self.gas_status.summary();
             let net_change = cost_summary.net_gas_usage();
 
-            match self.payment_method {
-                PaymentMethod::AddressBalance(payer_address) => {
+            match gas_payment_location {
+                PaymentLocation::AddressBalance(payer_address) => {
+                    // TODO tracing?
                     if net_change != 0 {
                         let balance_type = sui_types::balance::Balance::type_tag(
                             sui_types::gas_coin::GAS::type_tag(),
                         );
-                        let accumulator_event = AccumulatorEvent::from_balance_change(
+                        let event = AccumulatorEvent::from_balance_change(
                             payer_address,
                             balance_type,
-                            net_change,
+                            net_change.checked_neg().unwrap(),
                         )
-                        .expect("Failed to create accumulator event for gas balance");
-
-                        temporary_store.add_accumulator_event(accumulator_event);
+                        .expect("Failed to create accumulator event for gas charging");
+                        temporary_store.add_accumulator_event(event);
                     }
-
-                    cost_summary
                 }
-                PaymentMethod::Coins(_) => {
-                    let gas_object_id = self.smashed_gas_coin.unwrap();
-
+                PaymentLocation::Coin(gas_object_id) => {
                     let mut gas_object =
                         temporary_store.read_object(&gas_object_id).unwrap().clone();
                     deduct_gas(&mut gas_object, net_change);
                     #[skip_checked_arithmetic]
                     trace!(net_change, gas_obj_id =? gas_object.id(), gas_obj_ver =? gas_object.version(), "Updated gas object");
-
-                    temporary_store.mutate_input_object(gas_object);
-                    cost_summary
+                    temporary_store.mutate_new_or_input_object(gas_object);
                 }
-                PaymentMethod::Unmetered => unreachable!(),
             }
+            cost_summary
         }
 
         /// Calculate total gas cost considering storage and rebate.
@@ -475,6 +464,191 @@ pub mod checked {
                 } else if execution_result.is_ok() {
                     *execution_result = Err(err);
                 }
+            }
+        }
+    }
+
+    impl SmashMetadata {
+        fn smash_gas(
+            &mut self,
+            tx_digest: &TransactionDigest,
+            temporary_store: &mut TemporaryStore<'_>,
+        ) {
+            // set gas charge location
+            self.gas_charge_location = self.smash_target().location();
+
+            // sum the value of all gas coins
+            let total_smashed = self
+                .methods
+                .iter()
+                .map(|payment| match payment {
+                    PaymentMethod::AddressBalance(_, reservation) => Ok(*reservation),
+                    PaymentMethod::Coin(obj_ref) => {
+                        let obj = temporary_store.objects().get(&obj_ref.0).unwrap();
+                        let Data::Move(move_obj) = &obj.data else {
+                            return Err(ExecutionError::invariant_violation(
+                                "Provided non-gas coin object as input for gas!",
+                            ));
+                        };
+                        if !move_obj.type_().is_gas_coin() {
+                            return Err(ExecutionError::invariant_violation(
+                                "Provided non-gas coin object as input for gas!",
+                            ));
+                        }
+                        Ok(move_obj.get_coin_value_unsafe())
+                    }
+                })
+                .collect::<Result<Vec<u64>, ExecutionError>>()
+                // transaction and certificate input checks must have insured that all gas coins
+                // are valid
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "Unable to process gas payments for transaction {}",
+                        tx_digest
+                    )
+                })
+                .iter()
+                .sum();
+            self.total_smashed = total_smashed;
+
+            let smash_target = self.smash_target();
+            let smash_location = smash_target.location();
+            // delete all gas objects except the primary_gas_object
+            for payment_method in &self.methods[1..] {
+                let location = payment_method.location();
+                assert_ne!(location, smash_location, "Payment methods must be unique");
+                match payment_method {
+                    PaymentMethod::AddressBalance(sui_address, reservation) => {
+                        let balance_type = sui_types::balance::Balance::type_tag(
+                            sui_types::gas_coin::GAS::type_tag(),
+                        );
+                        let event = AccumulatorEvent::from_balance_change(
+                            *sui_address,
+                            balance_type,
+                            i64::try_from(*reservation).unwrap().checked_neg().unwrap(),
+                        )
+                        .expect("Failed to create accumulator event for gas smashing");
+                        temporary_store.add_accumulator_event(event);
+                    }
+                    PaymentMethod::Coin((id, _, _)) => {
+                        temporary_store.delete_input_object(id);
+                    }
+                }
+            }
+            match smash_target {
+                PaymentMethod::AddressBalance(sui_address, reservation) => {
+                    // The reservation here is only a maximal withdrawal from this address balance
+                    // We do not need to withdraw here unless necessary, which will be done during
+                    // gas charging
+                    let deposit = total_smashed - *reservation;
+                    if deposit != 0 {
+                        let balance_type = sui_types::balance::Balance::type_tag(
+                            sui_types::gas_coin::GAS::type_tag(),
+                        );
+                        let event = AccumulatorEvent::from_balance_change(
+                            *sui_address,
+                            balance_type,
+                            i64::try_from(deposit).unwrap(),
+                        )
+                        .expect("Failed to create accumulator event for gas smashing");
+                        temporary_store.add_accumulator_event(event);
+                    }
+                }
+                PaymentMethod::Coin((gas_coin_id, _, _)) => {
+                    let mut primary_gas_object = temporary_store
+                        .objects()
+                        .get(gas_coin_id)
+                        // unwrap should be safe because we checked that this exists in `self.objects()` above
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Invariant violation: gas coin not found in store in txn {}",
+                                tx_digest
+                            )
+                        })
+                        .clone();
+                    primary_gas_object
+                        .data
+                        .try_as_move_mut()
+                        // unwrap should be safe because we checked that the primary gas object was a coin object above.
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Invariant violation: invalid coin object in txn {}",
+                                tx_digest
+                            )
+                        })
+                        .set_coin_value_unsafe(total_smashed);
+                    temporary_store.mutate_input_object(primary_gas_object);
+                }
+            }
+        }
+
+        fn smash_target(&self) -> &PaymentMethod {
+            &self.methods[0]
+        }
+
+        fn used_coins(&self) -> impl Iterator<Item = &'_ ObjectRef> {
+            self.methods.iter().filter_map(|method| match method {
+                PaymentMethod::Coin(obj_ref) => Some(obj_ref),
+                PaymentMethod::AddressBalance(_, _) => None,
+            })
+        }
+    }
+
+    impl PaymentKind {
+        pub fn unmetered() -> Self {
+            Self(PaymentKind_::Unmetered)
+        }
+
+        pub fn smash(payment_methods: Vec<PaymentMethod>) -> Option<Self> {
+            debug_assert!(
+                !payment_methods.is_empty(),
+                "GasCharger must have at least one payment method"
+            );
+            if payment_methods.is_empty() {
+                return None;
+            }
+            let mut unique_methods = IndexMap::new();
+            for payment_method in payment_methods {
+                match (
+                    unique_methods.entry(payment_method.location()),
+                    payment_method,
+                ) {
+                    (indexmap::map::Entry::Vacant(entry), payment_method) => {
+                        entry.insert(payment_method);
+                    }
+                    (
+                        indexmap::map::Entry::Occupied(mut occupied),
+                        PaymentMethod::AddressBalance(other, additional),
+                    ) => {
+                        let PaymentMethod::AddressBalance(addr, amount) = occupied.get_mut() else {
+                            unreachable!("Payment method does not match location")
+                        };
+                        assert_eq!(*addr, other, "Payment method does not match location");
+                        *amount += additional;
+                    }
+                    (indexmap::map::Entry::Occupied(_), _) => {
+                        debug_assert!(
+                            false,
+                            "Duplicate coin payment method found, \
+                             which should have been prevented by input checks"
+                        );
+                        return None;
+                    }
+                }
+            }
+            let unique_methods = unique_methods
+                .into_iter()
+                .map(|(_, method)| method)
+                .collect::<Vec<_>>();
+            Some(Self(PaymentKind_::Smash(unique_methods)))
+        }
+    }
+
+    impl PaymentMethod {
+        pub fn location(&self) -> PaymentLocation {
+            match self {
+                PaymentMethod::Coin(obj_ref) => PaymentLocation::Coin(obj_ref.0),
+                PaymentMethod::AddressBalance(addr, _) => PaymentLocation::AddressBalance(*addr),
             }
         }
     }

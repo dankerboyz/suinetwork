@@ -70,7 +70,10 @@ use sui_storage::{
 };
 use sui_swarm_config::genesis_config::AccountConfig;
 use sui_swarm_config::network_config_builder::KeyPairWrapper;
+use sui_types::accumulator_root::AccumulatorValue;
+use sui_types::balance::Balance;
 use sui_types::base_types::{SequenceNumber, VersionNumber};
+use sui_types::coin_reservation::ParsedObjectRefWithdrawal;
 use sui_types::committee::EpochId;
 use sui_types::crypto::{
     AuthorityKeyPair, AuthorityPublicKeyBytes, RandomnessRound, get_authority_key_pair,
@@ -80,6 +83,7 @@ use sui_types::effects::{
     AccumulatorOperation, TransactionEffects, TransactionEffectsAPI, TransactionEvents,
 };
 use sui_types::execution_status::ExecutionErrorKind;
+use sui_types::gas_coin::GAS;
 use sui_types::messages_checkpoint::{
     CheckpointContents, CheckpointContentsDigest, CheckpointSequenceNumber, VerifiedCheckpoint,
 };
@@ -249,6 +253,7 @@ impl AdapterInitConfig {
             allow_references_in_ptbs,
             enable_non_exclusive_writes,
             enable_address_balance_gas_payments,
+            enable_coin_reservations,
         } = sui_args;
 
         let map = verify_and_create_named_address_mapping(named_addresses).unwrap();
@@ -289,6 +294,9 @@ impl AdapterInitConfig {
         }
         if enable_address_balance_gas_payments {
             protocol_config.enable_address_balance_gas_payments_for_testing();
+        }
+        if enable_coin_reservations {
+            protocol_config.enable_coin_reservation_for_testing();
         }
         // Older protocol versions use deprecated congestion control modes. Override to use
         // ExecutionTimeEstimate mode which is the only supported mode.
@@ -561,7 +569,7 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                 builder.publish_immutable(modules_bytes, dependencies);
             };
             let pt = builder.finish();
-            let payments = self.get_payments(sender_acc, vec![]);
+            let payments = self.get_payments(sender_acc, None);
 
             let transaction = TransactionData::new_programmable(
                 sender_acc.address,
@@ -588,7 +596,7 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
             let pt = builder.finish();
             TransactionData::new_programmable(sender, gas, pt, gas_budget, gas_price)
         };
-        let transaction = self.sign_txn(sender, data);
+        let transaction = self.sign_txn(sender, None, data);
         let summary = self.execute_txn(transaction).await?;
         let created_package = summary
             .created
@@ -960,7 +968,7 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                 recipient,
                 sender,
                 gas_budget,
-                address_balance_gas,
+                gas_payment,
                 gas_price,
             }) => {
                 let mut builder = ProgrammableTransactionBuilder::new();
@@ -971,19 +979,20 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                 };
                 let gas_price: u64 = gas_price.unwrap_or(self.gas_price);
                 let gas_budget = gas_budget.unwrap_or(DEFAULT_GAS_BUDGET);
-                let expiration = if address_balance_gas {
+                let is_address_balance_gas =
+                    matches!(&gas_payment, Some(GasPaymentList(specs)) if specs.is_empty());
+                let expiration = if is_address_balance_gas {
                     self.get_replay_protected_expiration()
                 } else {
                     TransactionExpiration::None
                 };
-                let transaction = self.sign_txn(sender, |sender, gas| {
+                let transaction = self.sign_txn(sender, gas_payment, |sender, gas| {
                     let rec_arg = builder.pure(recipient).unwrap();
                     builder.command(sui_types::transaction::Command::TransferObjects(
                         vec![obj_arg],
                         rec_arg,
                     ));
                     let pt = builder.finish();
-                    let gas = if address_balance_gas { vec![] } else { gas };
                     let mut tx_data =
                         TransactionData::new_programmable(sender, gas, pt, gas_budget, gas_price);
                     *tx_data.expiration_mut_for_testing() = expiration;
@@ -1011,7 +1020,6 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                 sender,
                 sponsor,
                 gas_budget,
-                address_balance_gas,
                 gas_price,
                 gas_payment,
                 dev_inspect,
@@ -1071,20 +1079,21 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                 }
 
                 let gas_budget = gas_budget.unwrap_or(DEFAULT_GAS_BUDGET);
+                let is_address_balance_gas =
+                    matches!(&gas_payment, Some(GasPaymentList(specs)) if specs.is_empty());
 
                 let summary = if !dev_inspect && !dry_run {
                     let gas_price = gas_price.unwrap_or(self.gas_price);
                     let expiration = match expiration {
                         Some(epoch) => TransactionExpiration::Epoch(epoch),
-                        None if address_balance_gas => self.get_replay_protected_expiration(),
+                        None if is_address_balance_gas => self.get_replay_protected_expiration(),
                         None => TransactionExpiration::None,
                     };
                     let transaction = self.sign_sponsor_txn(
                         sender,
                         sponsor,
-                        gas_payment.unwrap_or_default(),
+                        gas_payment,
                         |sender, sponsor, gas| {
-                            let gas = if address_balance_gas { vec![] } else { gas };
                             let mut tx_data = TransactionData::new_programmable_allow_sponsor(
                                 sender,
                                 gas,
@@ -1102,17 +1111,13 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                     let gas_price = gas_price.unwrap_or(self.gas_price);
                     let expiration = match expiration {
                         Some(epoch) => TransactionExpiration::Epoch(epoch),
-                        None if address_balance_gas => self.get_replay_protected_expiration(),
+                        None if is_address_balance_gas => self.get_replay_protected_expiration(),
                         None => TransactionExpiration::None,
                     };
                     let sender = self.get_sender(sender);
                     let sponsor = sponsor.map_or(sender, |a| self.get_sender(Some(a)));
 
-                    let payments = if address_balance_gas {
-                        vec![]
-                    } else {
-                        self.get_payments(sponsor, gas_payment.unwrap_or_default())
-                    };
+                    let payments = self.get_payments(sponsor, gas_payment);
 
                     let mut transaction = TransactionData::new_programmable(
                         sender.address,
@@ -1142,7 +1147,7 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                 dependencies,
                 sender,
                 gas_budget,
-                address_balance_gas,
+                gas_payment,
                 dry_run,
                 syntax,
                 policy,
@@ -1233,7 +1238,7 @@ impl MoveTestAdapter<'_> for SuiTestAdapter {
                             dry_run,
                             policy,
                             gas_price,
-                            address_balance_gas,
+                            gas_payment.clone(),
                         ).await?;
                         Ok((output, modules))
                     },
@@ -1626,7 +1631,7 @@ impl SuiTestAdapter {
         dry_run: bool,
         policy: u8,
         gas_price: u64,
-        address_balance_gas: bool,
+        gas_payment: Option<GasPaymentList>,
     ) -> anyhow::Result<Option<String>> {
         let modules_bytes = modules
             .iter()
@@ -1674,16 +1679,20 @@ impl SuiTestAdapter {
         );
 
         let pt = builder.finish();
-        let expiration = if address_balance_gas {
+        let is_address_balance_gas =
+            matches!(&gas_payment, Some(GasPaymentList(specs)) if specs.is_empty());
+        let expiration = if is_address_balance_gas {
             self.get_replay_protected_expiration()
         } else {
             TransactionExpiration::None
         };
 
         if dry_run {
+            let sender_account = self.get_sender(Some(sender.clone()));
+            let payments = self.get_payments(sender_account, gas_payment);
             let mut transaction = TransactionData::new_programmable(
-                self.get_sender(Some(sender)).address,
-                vec![],
+                sender_account.address,
+                payments,
                 pt,
                 gas_budget,
                 gas_price,
@@ -1694,13 +1703,12 @@ impl SuiTestAdapter {
         }
 
         let data = |sender, gas: Vec<ObjectRef>| {
-            let gas = if address_balance_gas { vec![] } else { gas };
             let mut tx_data =
                 TransactionData::new_programmable(sender, gas, pt, gas_budget, gas_price);
             *tx_data.expiration_mut_for_testing() = expiration;
             tx_data
         };
-        let transaction = self.sign_txn(Some(sender), data);
+        let transaction = self.sign_txn(Some(sender), gas_payment, data);
         let summary = self.execute_txn(transaction).await?;
 
         let created_package = summary
@@ -1734,44 +1742,74 @@ impl SuiTestAdapter {
     fn sign_txn(
         &self,
         sender: Option<String>,
+        payment: Option<GasPaymentList>,
         txn_data: impl FnOnce(
             /* sender */ SuiAddress,
             /* gas */ Vec<ObjectRef>,
         ) -> TransactionData,
     ) -> Transaction {
-        self.sign_sponsor_txn(sender, None, vec![], move |sender, _, gas| {
+        self.sign_sponsor_txn(sender, None, payment, move |sender, _, gas| {
             txn_data(sender, gas)
         })
     }
 
-    fn get_payments(&self, sponsor: &TestAccount, payments: Vec<FakeID>) -> Vec<ObjectRef> {
-        let payments = if payments.is_empty() {
-            vec![sponsor.gas]
-        } else {
-            payments
-                .into_iter()
-                .map(|payment| {
-                    self.fake_to_real_object_id(payment)
-                        .expect("Could not find specified payment object")
-                })
-                .collect::<Vec<ObjectID>>()
-        };
+    fn get_payments(
+        &self,
+        sponsor: &TestAccount,
+        payments: Option<GasPaymentList>,
+    ) -> Vec<ObjectRef> {
+        match payments {
+            None => {
+                // No gas payment specified, use sponsor's default gas coin
+                let obj = self.get_object(&sponsor.gas, None).unwrap();
+                vec![obj.compute_object_reference()]
+            }
+            Some(GasPaymentList(specs)) if specs.is_empty() => {
+                // Empty list = address balance gas payment
+                vec![]
+            }
+            Some(GasPaymentList(specs)) => {
+                let chain_id = self.get_chain_identifier();
+                let current_epoch = self.get_latest_epoch_id().unwrap_or(0);
 
-        payments
-            .into_iter()
-            .map(|payment| {
-                self.get_object(&payment, None)
-                    .unwrap()
-                    .compute_object_reference()
-            })
-            .collect()
+                specs
+                    .into_iter()
+                    .map(|spec| match spec {
+                        GasPaymentSpec::Object(fake_id) => {
+                            let obj_id = self
+                                .fake_to_real_object_id(fake_id)
+                                .expect("Could not find specified payment object");
+                            self.get_object(&obj_id, None)
+                                .unwrap()
+                                .compute_object_reference()
+                        }
+                        GasPaymentSpec::CoinReservation(amount) => {
+                            // Compute the accumulator object ID for the sponsor's SUI balance
+                            let accumulator_obj_id = *AccumulatorValue::get_field_id(
+                                sponsor.address,
+                                &Balance::type_tag(GAS::type_tag()),
+                            )
+                            .expect("Failed to compute accumulator object ID")
+                            .inner();
+
+                            ParsedObjectRefWithdrawal::new(
+                                accumulator_obj_id,
+                                current_epoch,
+                                amount,
+                            )
+                            .encode(SequenceNumber::new(), chain_id)
+                        }
+                    })
+                    .collect()
+            }
+        }
     }
 
     fn sign_sponsor_txn(
         &self,
         sender: Option<String>,
         sponsor: Option<String>,
-        payment: Vec<FakeID>,
+        payment: Option<GasPaymentList>,
         txn_data: impl FnOnce(
             /* sender */ SuiAddress,
             /* sponsor */ SuiAddress,
@@ -1839,7 +1877,7 @@ impl SuiTestAdapter {
             let pt = builder.finish();
             TransactionData::new_programmable(sender, gas, pt, gas_budget, gas_price)
         };
-        Ok(self.sign_txn(sender, data))
+        Ok(self.sign_txn(sender, None, data))
     }
 
     async fn execute_txn(&mut self, transaction: Transaction) -> anyhow::Result<TxnSummary> {

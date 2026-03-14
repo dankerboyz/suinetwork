@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Tests that --address-balance-gas pays for gas from the address balance,
+// Tests that --gas-payment [] (address balance gas) pays for gas from the address balance,
 // leaving owned gas objects untouched.
 
 //# init --addresses test=0x0 --accounts A --enable-address-balance-gas-payments --enable-accumulators
@@ -18,10 +18,10 @@
 //# create-checkpoint
 
 // Empty transaction using address balance gas
-//# programmable --sender A --address-balance-gas
+//# programmable --sender A --gas-payment []
 
 // Use the object, but not as gas
-//# programmable --sender A --address-balance-gas --inputs object(0,0)
+//# programmable --sender A --gas-payment [] --inputs object(0,0)
 
 // View gas coin after -- balance should be unchanged (except for the initial send_funds tx)
 //# view-object 0,0
