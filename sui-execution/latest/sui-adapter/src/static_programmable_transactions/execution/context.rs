@@ -5,7 +5,7 @@ use crate::{
     adapter,
     data_store::linked_data_store::LinkedDataStore,
     execution_mode::ExecutionMode,
-    gas_charger::GasCharger,
+    gas_charger::{GasCharger, GasPayment, PaymentLocation},
     gas_meter::SuiGasMeter,
     programmable_transactions::{self as legacy_ptb},
     sp,
@@ -45,10 +45,13 @@ use std::{
     sync::Arc,
 };
 use sui_move_natives::object_runtime::{
-    self, LoadedRuntimeObject, ObjectRuntime, RuntimeResults, get_all_uids, max_event_error,
+    self, LoadedRuntimeObject, MoveAccumulatorAction, MoveAccumulatorEvent, MoveAccumulatorValue,
+    ObjectRuntime, RuntimeResults, get_all_uids, max_event_error,
 };
 use sui_types::{
     TypeTag,
+    accumulator_root::AccumulatorValue,
+    balance::Balance,
     base_types::{MoveObjectType, ObjectID, SequenceNumber, TxContext},
     error::{ExecutionError, SafeIndex},
     execution::ExecutionResults,
@@ -121,7 +124,7 @@ struct Locations {
     // A single local for holding the TxContext
     tx_context_value: Locals,
     /// The runtime value for the Gas coin, None if no gas coin is provided
-    gas: Option<(InputObjectMetadata, Locals)>,
+    gas: Option<(GasPayment, InputObjectMetadata, Locals)>,
     /// The runtime value for the input objects args
     input_object_metadata: Vec<(T::InputIndex, InputObjectMetadata)>,
     object_inputs: Locals,
@@ -175,7 +178,7 @@ impl Locations {
         Ok(match location {
             T::Location::TxContext => ResolvedLocation::Local(self.tx_context_value.local(0)?),
             T::Location::GasCoin => {
-                let (_, gas_locals) = unwrap!(self.gas.as_mut(), "Gas coin not provided");
+                let (_, _, gas_locals) = unwrap!(self.gas.as_mut(), "Gas coin not provided");
                 ResolvedLocation::Local(gas_locals.local(0)?)
             }
             T::Location::ObjectInput(i) => ResolvedLocation::Local(self.object_inputs.local(i)?),
@@ -220,7 +223,7 @@ impl<'env, 'pc, 'vm, 'state, 'linkage, 'gas> Context<'env, 'pc, 'vm, 'state, 'li
         metrics: Arc<LimitsMetrics>,
         tx_context: Rc<RefCell<TxContext>>,
         gas_charger: &'gas mut GasCharger,
-        gas_coin: Option<ObjectID>,
+        payment_location: Option<GasPayment>,
         pure_input_bytes: IndexSet<Vec<u8>>,
         object_inputs: Vec<T::ObjectInput>,
         input_withdrawal_metadata: Vec<T::WithdrawalInput>,
@@ -247,28 +250,56 @@ impl<'env, 'pc, 'vm, 'state, 'linkage, 'gas> Context<'env, 'pc, 'vm, 'state, 'li
         let withdrawal_inputs = Locals::new(withdrawal_values)?;
         let pure_inputs = Locals::new_invalid(pure_input_metadata.len())?;
         let receiving_inputs = Locals::new_invalid(receiving_input_metadata.len())?;
-        let gas = match gas_coin {
-            Some(gas_coin) => {
+        let mut new_gas_coin_id = None;
+        let gas = match payment_location {
+            Some(gas_payment)
+                if matches!(gas_payment.location, PaymentLocation::AddressBalance(_))
+                    && !env.protocol_config.gasless_transaction_drop_safety() =>
+            {
+                None
+            }
+            Some(gas_payment) => {
                 let ty = env.gas_coin_type()?;
-                let (gas_metadata, gas_value) = load_object_arg_impl(
-                    gas_charger,
-                    env,
-                    &mut input_object_map,
-                    gas_coin,
-                    ObjectMutability::Mutable,
-                    ty,
-                )?;
+                let (gas_metadata, gas_value) = match gas_payment.location {
+                    PaymentLocation::AddressBalance(sui_address) => {
+                        let max_gas_in_balance = gas_charger.gas_budget();
+                        assert_invariant!(
+                            gas_payment.amount >= max_gas_in_balance,
+                            "not enough gas to pay. How did we get this far?"
+                        );
+                        let id = tx_context.borrow_mut().fresh_id();
+                        new_gas_coin_id = Some(id);
+
+                        let metadata = InputObjectMetadata {
+                            id,
+                            mutability: ObjectMutability::Mutable,
+                            owner: Owner::AddressOwner(sui_address),
+                            version: SequenceNumber::new(),
+                            type_: ty,
+                        };
+                        let coin = Value::coin(id, gas_payment.amount);
+                        (metadata, coin)
+                    }
+                    PaymentLocation::Coin(gas_coin_id) => load_object_arg_impl(
+                        gas_charger,
+                        env,
+                        &mut input_object_map,
+                        gas_coin_id,
+                        ObjectMutability::Mutable,
+                        ty,
+                    )?,
+                };
                 let mut gas_locals = Locals::new([Some(gas_value)])?;
                 let gas_local = gas_locals.local(0)?;
                 let gas_ref = gas_local.borrow()?;
                 // We have already checked that the gas balance is enough to cover the gas budget
                 let max_gas_in_balance = gas_charger.gas_budget();
                 gas_ref.coin_ref_subtract_balance(max_gas_in_balance)?;
-                Some((gas_metadata, gas_locals))
+                Some((gas_payment, gas_metadata, gas_locals))
             }
             None => None,
         };
-        let native_extensions = adapter::new_native_extensions(
+        let mut native_extensions = adapter::new_native_extensions(
             env.state_view.as_child_resolver(),
             input_object_map,
             !gas_charger.is_unmetered(),
@@ -276,6 +307,14 @@ impl<'env, 'pc, 'vm, 'state, 'linkage, 'gas> Context<'env, 'pc, 'vm, 'state, 'li
             metrics.clone(),
             tx_context.clone(),
         );
+        if let Some(new_gas_coin_id) = new_gas_coin_id {
+            // If we created a new gas coin for the transaction,
+            // we need to add it to the object runtime
+            native_extensions
+                .get_mut::<ObjectRuntime>()
+                .and_then(|object_runtime| object_runtime.new_id(new_gas_coin_id))
+                .map_err(|e| env.convert_vm_error(e.finish(Location::Undefined)))?;
+        }
 
         debug_assert_eq!(gas_charger.move_gas_status().stack_height_current(), 0);
         let tx_context_value = Locals::new(vec![Some(Value::new_tx_context(
@@ -317,8 +356,12 @@ impl<'env, 'pc, 'vm, 'state, 'linkage, 'gas> Context<'env, 'pc, 'vm, 'state, 'li
         let mut loaded_runtime_objects = BTreeMap::new();
         let mut by_value_shared_objects = BTreeSet::new();
         let mut consensus_owner_objects = BTreeMap::new();
+        let mut gas_payment_location = None;
         let gas = gas
-            .map(|(m, mut g)| Result::<_, ExecutionError>::Ok((m, g.local(0)?.move_if_valid()?)))
+            .map(|(payment_location, m, mut g)| {
+                gas_payment_location = Some(payment_location);
+                Result::<_, ExecutionError>::Ok((m, g.local(0)?.move_if_valid()?))
+            })
             .transpose()?;
         let gas_id_opt = gas.as_ref().map(|(m, _)| m.id);
         let object_inputs = object_input_metadata
@@ -387,7 +430,7 @@ impl<'env, 'pc, 'vm, 'state, 'linkage, 'gas> Context<'env, 'pc, 'vm, 'state, 'li
             loaded_child_objects,
             mut created_object_ids,
             deleted_object_ids,
-            accumulator_events,
+            mut accumulator_events,
             settlement_input_sui,
             settlement_output_sui,
         } = object_runtime.finish()?;
@@ -395,9 +438,18 @@ impl<'env, 'pc, 'vm, 'state, 'linkage, 'gas> Context<'env, 'pc, 'vm, 'state, 'li
             remaining_events.is_empty(),
             "Events should be taken after every Move call"
         );
-        // Refund unused gas
+        // Refund unused gas to the coin, real or ephemeral
         if let Some(gas_id) = gas_id_opt {
             refund_max_gas_budget(&mut writes, gas_charger, gas_id)?;
+            finish_ephemeral_gas_coin(
+                gas_charger,
+                &mut writes,
+                &mut loaded_runtime_objects,
+                &mut created_object_ids,
+                &mut accumulator_events,
+                gas_id,
+                gas_payment_location,
+            )?;
         }
 
         loaded_runtime_objects.extend(loaded_child_objects);
@@ -1403,6 +1455,116 @@ fn refund_max_gas_budget<OType>(
     local.borrow()?.coin_ref_add_balance(additional)?;
     // put the value back
     *value_ref = local.move_()?.into();
+    Ok(())
+}
+
+/// If the gas coin was created from an address balance (ephemeral), remove it from the writes
+/// and loaded runtime objects, and return the remaining balance to the in-memory store.
+/// In any case, if it was ephemeral, it needs to be removed from loaded runtime objects
+fn finish_ephemeral_gas_coin<OType>(
+    gas_charger: &mut GasCharger,
+    writes: &mut IndexMap<ObjectID, (Owner, OType, VMValue)>,
+    loaded_runtime_objects: &mut BTreeMap<ObjectID, LoadedRuntimeObject>,
+    created_object_ids: &mut IndexSet<ObjectID>,
+    accumulator_events: &mut Vec<MoveAccumulatorEvent>,
+    gas_id: ObjectID,
+    gas_payment: Option<GasPayment>,
+) -> Result<(), ExecutionError> {
+    let Some(gas_payment) = gas_payment else {
+        invariant_violation!("Gas payment should always be present at this point");
+    };
+    let address = match gas_payment.location {
+        // The gas payment was a coin, so it is not ephemeral
+        PaymentLocation::Coin(_) => return Ok(()),
+        PaymentLocation::AddressBalance(address) => address,
+    };
+
+    // Always remove the ephemeral coin from loaded runtime objects
+    loaded_runtime_objects.remove(&gas_id);
+
+    // See if the gas coin was transferred or remains with the original owner
+    let Some((owner, _ty, _value)) = writes.get(&gas_id) else {
+        invariant_violation!("Ephemeral gas coin must be in writes")
+    };
+    let owner_changed =
+        matches!(owner, Owner::AddressOwner(owner_address) if *owner_address != address);
+    let net_balance_change = if owner_changed {
+        // double check that the gas coin has enough balance
+        let coin_value = {
+            let Some((_, _, value_ref)) = writes.get_mut(&gas_id) else {
+                invariant_violation!("Ephemeral gas coin must be in writes")
+            };
+            let value = std::mem::replace(value_ref, VMValue::u8(0));
+            let mut locals = Locals::new([Some(value.into())])?;
+            let mut local = locals.local(0)?;
+            let coin_value = local.borrow()?.coin_ref_value()?;
+            *value_ref = local.move_()?.into();
+            coin_value
+        };
+        assert_invariant!(
+            coin_value >= gas_charger.gas_budget(),
+            "Gas coin balance should be at least the max gas budget"
+        );
+        // put the value back
+
+        // if the owner changed, then the gas coin has a new location, so we fully withdraw
+        // the gas amount
+        gas_charger.override_gas_charge_location(PaymentLocation::Coin(gas_id))?;
+        let Some(net_balance_change) = gas_payment
+            .amount
+            .try_into()
+            .ok()
+            .and_then(|i: i64| i.checked_neg())
+        else {
+            invariant_violation!("Gas payment amount cannot be represented as i64")
+        };
+        net_balance_change
+    } else {
+        // We are in the case where the coin is with the original owner, so we need to destroy it and
+        // create an accumulator event for the net balance change
+        let was_created = created_object_ids.shift_remove(&gas_id);
+        assert_invariant!(was_created, "ephemeral coin should be newly created");
+        let Some((_owner, _ty, value)) = writes.shift_remove(&gas_id) else {
+            invariant_violation!("checked above that the gas coin was present")
+        };
+        let (_id, remaining_balance) = Value::from(value).unpack_coin()?;
+        // gas_payment.amount is the original value of the ephemeral coin.
+        // If net_balance_change is negative, then balance was spent/withdrawn from the gas coin.
+        // If the net_balance_change is positive, then balance was added/merged to the gas coin.
+        let Some(net_balance_change): Option<i64> = (remaining_balance as i128)
+            .checked_sub(gas_payment.amount as i128)
+            .and_then(|i| i.try_into().ok())
+        else {
+            invariant_violation!("Remaining balance could not be represented as i64")
+        };
+        net_balance_change
+    };
+    if net_balance_change != 0 {
+        let balance_type = Balance::type_tag(sui_types::gas_coin::GAS::type_tag());
+        let Some(accumulator_id) = AccumulatorValue::get_field_id(address, &balance_type).ok()
+        else {
+            invariant_violation!("Failed to compute accumulator field id")
+        };
+        let (action, value) = if net_balance_change < 0 {
+            (
+                MoveAccumulatorAction::Split,
+                MoveAccumulatorValue::U64(net_balance_change.unsigned_abs()),
+            )
+        } else {
+            (
+                MoveAccumulatorAction::Merge,
+                MoveAccumulatorValue::U64(net_balance_change as u64),
+            )
+        };
+        accumulator_events.push(MoveAccumulatorEvent {
+            accumulator_id: *accumulator_id.inner(),
+            action,
+            target_addr: address.into(),
+            target_ty: balance_type,
+            value,
+        });
+    }
+
     Ok(())
 }
 
