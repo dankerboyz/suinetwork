@@ -36,12 +36,12 @@ task 3, lines 18-20:
 Checkpoint created: 1
 
 task 4, lines 21-23:
-//# programmable --sender A --address-balance-gas
+//# programmable --sender A --gas-payment-vec []
 // Use the object, but not as gas
 Error: Error checking transaction input objects: Wrong number of parameters for the transaction
 
 task 5, lines 24-26:
-//# programmable --sender A --address-balance-gas --inputs object(0,0)
+//# programmable --sender A --gas-payment-vec [] --inputs object(0,0)
 // View gas coin after -- balance should be unchanged (except for the initial send_funds tx)
 mutated: object(0,0)
 accumulators_written: (object(2,0), A, sui::balance::Balance<sui::sui::SUI>, Split)
