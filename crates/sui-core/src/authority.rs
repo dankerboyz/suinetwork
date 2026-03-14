@@ -132,7 +132,7 @@ use sui_types::effects::{
     InputConsensusObject, SignedTransactionEffects, TransactionEffects, TransactionEffectsAPI,
     TransactionEvents, VerifiedSignedTransactionEffects,
 };
-use sui_types::error::{ExecutionError, SuiErrorKind, UserInputError};
+use sui_types::error::{ExecutionError, ExecutionErrorTrait, SuiErrorKind, UserInputError};
 use sui_types::event::{Event, EventID};
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
 use sui_types::execution_status::ExecutionErrorKind;
@@ -1957,29 +1957,63 @@ impl AuthorityState {
 
         #[allow(unused_mut)]
         let (inner_temp_store, _, mut effects, timings, execution_error_opt) =
-            epoch_store.executor().execute_transaction_to_effects(
-                &tracking_store,
-                protocol_config,
-                self.metrics.limits_metrics.clone(),
-                // TODO: would be nice to pass the whole NodeConfig here, but it creates a
-                // cyclic dependency w/ sui-adapter
-                self.config
-                    .expensive_safety_check_config
-                    .enable_deep_per_tx_sui_conservation_check(),
-                execution_params,
-                &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+            if self.is_fullnode(epoch_store) {
                 epoch_store
-                    .epoch_start_config()
-                    .epoch_data()
-                    .epoch_start_timestamp(),
-                input_objects,
-                gas_data,
-                gas_status,
-                kind,
-                signer,
-                tx_digest,
-                &mut None,
-            );
+                    .executor()
+                    .execute_transaction_to_effects_for_fullnode(
+                        &tracking_store,
+                        protocol_config,
+                        self.metrics.limits_metrics.clone(),
+                        self.config
+                            .expensive_safety_check_config
+                            .enable_deep_per_tx_sui_conservation_check(),
+                        execution_params,
+                        &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+                        epoch_store
+                            .epoch_start_config()
+                            .epoch_data()
+                            .epoch_start_timestamp(),
+                        input_objects,
+                        gas_data,
+                        gas_status,
+                        kind,
+                        signer,
+                        tx_digest,
+                        &mut None,
+                    )
+            } else {
+                let (inner_temp_store, gas_status, effects, timings, result) =
+                    epoch_store.executor().execute_transaction_to_effects(
+                        &tracking_store,
+                        protocol_config,
+                        self.metrics.limits_metrics.clone(),
+                        // TODO: would be nice to pass the whole NodeConfig here, but it creates a
+                        // cyclic dependency w/ sui-adapter
+                        self.config
+                            .expensive_safety_check_config
+                            .enable_deep_per_tx_sui_conservation_check(),
+                        execution_params,
+                        &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+                        epoch_store
+                            .epoch_start_config()
+                            .epoch_data()
+                            .epoch_start_timestamp(),
+                        input_objects,
+                        gas_data,
+                        gas_status,
+                        kind,
+                        signer,
+                        tx_digest,
+                        &mut None,
+                    );
+                (
+                    inner_temp_store,
+                    gas_status,
+                    effects,
+                    timings,
+                    result.map_err(Into::into),
+                )
+            };
 
         let object_funds_checker = self.object_funds_checker.load();
         if let Some(object_funds_checker) = object_funds_checker.as_ref()
@@ -2290,26 +2324,56 @@ impl AuthorityState {
             Some(error) => ExecutionOrEarlyError::Err(error),
             None => ExecutionOrEarlyError::Ok(()),
         };
-        let (inner_temp_store, _, effects, _timings, execution_error) = executor
-            .execute_transaction_to_effects(
-                self.get_backing_store().as_ref(),
-                protocol_config,
-                self.metrics.limits_metrics.clone(),
-                expensive_checks,
-                execution_params,
-                &epoch_store.epoch_start_config().epoch_data().epoch_id(),
-                epoch_store
-                    .epoch_start_config()
-                    .epoch_data()
-                    .epoch_start_timestamp(),
-                checked_input_objects,
-                gas_data,
-                gas_status,
-                kind,
-                signer,
-                transaction_digest,
-                &mut None,
-            );
+        let (inner_temp_store, _, effects, _timings, execution_error) =
+            if self.is_fullnode(epoch_store) {
+                executor.execute_transaction_to_effects_for_fullnode(
+                    self.get_backing_store().as_ref(),
+                    protocol_config,
+                    self.metrics.limits_metrics.clone(),
+                    expensive_checks,
+                    execution_params,
+                    &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+                    epoch_store
+                        .epoch_start_config()
+                        .epoch_data()
+                        .epoch_start_timestamp(),
+                    checked_input_objects,
+                    gas_data,
+                    gas_status,
+                    kind,
+                    signer,
+                    transaction_digest,
+                    &mut None,
+                )
+            } else {
+                let (inner_temp_store, gas_status, effects, timings, result) = executor
+                    .execute_transaction_to_effects(
+                        self.get_backing_store().as_ref(),
+                        protocol_config,
+                        self.metrics.limits_metrics.clone(),
+                        expensive_checks,
+                        execution_params,
+                        &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+                        epoch_store
+                            .epoch_start_config()
+                            .epoch_data()
+                            .epoch_start_timestamp(),
+                        checked_input_objects,
+                        gas_data,
+                        gas_status,
+                        kind,
+                        signer,
+                        transaction_digest,
+                        &mut None,
+                    );
+                (
+                    inner_temp_store,
+                    gas_status,
+                    effects,
+                    timings,
+                    result.map_err(Into::into),
+                )
+            };
         let tx_digest = *effects.transaction_digest();
 
         let module_cache =
@@ -2354,7 +2418,7 @@ impl AuthorityState {
         let execution_error_source = execution_error
             .as_ref()
             .err()
-            .and_then(|e| e.source().as_ref().map(|e| e.to_string()));
+            .and_then(|e| e.source_ref().map(|e| e.to_string()));
 
         Ok((
             DryRunTransactionBlockResponse {

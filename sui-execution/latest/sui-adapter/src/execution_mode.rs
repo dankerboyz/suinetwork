@@ -4,9 +4,10 @@
 use crate::execution_value::{RawValueType, Value};
 use crate::type_resolver::TypeTagResolver;
 use move_core_types::language_storage::TypeTag;
-use sui_types::{
-    error::ExecutionError, execution::ExecutionResult, transaction::Argument, transfer::Receiving,
-};
+use std::marker::PhantomData;
+use sui_types::error::{ExecutionError, ExecutionErrorTrait};
+use sui_types::execution_status::ExecutionFailure;
+use sui_types::{execution::ExecutionResult, transaction::Argument, transfer::Receiving};
 
 pub type TransactionIndex = usize;
 
@@ -15,6 +16,8 @@ pub trait ExecutionMode {
     type ArgumentUpdates;
     /// the gathered results from batched executions
     type ExecutionResults;
+    /// The error type produced during execution
+    type Error: ExecutionErrorTrait;
 
     /// Controls the calling of arbitrary Move functions
     fn allow_arbitrary_function_calls() -> bool;
@@ -46,7 +49,7 @@ pub trait ExecutionMode {
         acc: &mut Self::ExecutionResults,
         argument_updates: Self::ArgumentUpdates,
         command_result: &[Value],
-    ) -> Result<(), ExecutionError>;
+    ) -> Result<(), Self::Error>;
 
     // == Arg/Result V2 ==
 
@@ -57,7 +60,7 @@ pub trait ExecutionMode {
         arg: Argument,
         bytes: Vec<u8>,
         type_: TypeTag,
-    ) -> Result<(), ExecutionError>;
+    ) -> Result<(), Self::Error>;
 
     fn finish_command_v2(
         acc: &mut Self::ExecutionResults,
@@ -72,6 +75,7 @@ pub struct Normal;
 impl ExecutionMode for Normal {
     type ArgumentUpdates = ();
     type ExecutionResults = ();
+    type Error = ExecutionFailure;
 
     fn allow_arbitrary_function_calls() -> bool {
         false
@@ -107,7 +111,7 @@ impl ExecutionMode for Normal {
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Self::ArgumentUpdates,
         _command_result: &[Value],
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -118,7 +122,73 @@ impl ExecutionMode for Normal {
         _arg: Argument,
         _bytes: Vec<u8>,
         _type_: TypeTag,
+    ) -> Result<(), Self::Error> {
+        invariant_violation!("should not be called");
+    }
+
+    fn finish_command_v2(
+        _acc: &mut Self::ExecutionResults,
+        _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
+        _command_result: Vec<(Vec<u8>, TypeTag)>,
     ) -> Result<(), ExecutionError> {
+        invariant_violation!("should not be called");
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct FullNode;
+
+impl ExecutionMode for FullNode {
+    type ArgumentUpdates = ();
+    type ExecutionResults = ();
+    type Error = ExecutionError;
+
+    fn allow_arbitrary_function_calls() -> bool {
+        false
+    }
+
+    fn allow_arbitrary_values() -> bool {
+        false
+    }
+
+    fn skip_conservation_checks() -> bool {
+        false
+    }
+
+    fn packages_are_predefined() -> bool {
+        false
+    }
+
+    fn empty_arguments() -> Self::ArgumentUpdates {}
+
+    fn empty_results() -> Self::ExecutionResults {}
+
+    fn add_argument_update(
+        _resolver: &impl TypeTagResolver,
+        _acc: &mut Self::ArgumentUpdates,
+        _arg: Argument,
+        _new_value: &Value,
+    ) -> Result<(), ExecutionError> {
+        Ok(())
+    }
+
+    fn finish_command(
+        _resolver: &impl TypeTagResolver,
+        _acc: &mut Self::ExecutionResults,
+        _argument_updates: Self::ArgumentUpdates,
+        _command_result: &[Value],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    const TRACK_EXECUTION: bool = false;
+
+    fn add_argument_update_v2(
+        _acc: &mut Self::ArgumentUpdates,
+        _arg: Argument,
+        _bytes: Vec<u8>,
+        _type_: TypeTag,
+    ) -> Result<(), Self::Error> {
         invariant_violation!("should not be called");
     }
 
@@ -137,6 +207,7 @@ pub struct Genesis;
 impl ExecutionMode for Genesis {
     type ArgumentUpdates = ();
     type ExecutionResults = ();
+    type Error = ExecutionError;
 
     fn allow_arbitrary_function_calls() -> bool {
         true
@@ -172,7 +243,7 @@ impl ExecutionMode for Genesis {
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Self::ArgumentUpdates,
         _command_result: &[Value],
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -183,7 +254,7 @@ impl ExecutionMode for Genesis {
         _arg: Argument,
         _bytes: Vec<u8>,
         _type_: TypeTag,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         invariant_violation!("should not be called");
     }
 
@@ -197,14 +268,18 @@ impl ExecutionMode for Genesis {
 }
 
 #[derive(Copy, Clone)]
-pub struct System;
+pub struct System<E = ExecutionFailure>(PhantomData<fn() -> E>);
 
 /// Execution mode for executing a system transaction, including the epoch change
 /// transaction and the consensus commit prologue. In this mode, we allow calls to
 /// any function bypassing visibility.
-impl ExecutionMode for System {
+impl<E> ExecutionMode for System<E>
+where
+    E: ExecutionErrorTrait,
+{
     type ArgumentUpdates = ();
     type ExecutionResults = ();
+    type Error = E;
 
     fn allow_arbitrary_function_calls() -> bool {
         // allows bypassing visibility for system calls
@@ -243,7 +318,7 @@ impl ExecutionMode for System {
         _acc: &mut Self::ExecutionResults,
         _argument_updates: Self::ArgumentUpdates,
         _command_result: &[Value],
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -254,7 +329,7 @@ impl ExecutionMode for System {
         _arg: Argument,
         _bytes: Vec<u8>,
         _type_: TypeTag,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         invariant_violation!("should not be called");
     }
 
@@ -275,6 +350,7 @@ pub struct DevInspect<const SKIP_ALL_CHECKS: bool>;
 impl<const SKIP_ALL_CHECKS: bool> ExecutionMode for DevInspect<SKIP_ALL_CHECKS> {
     type ArgumentUpdates = Vec<(Argument, Vec<u8>, TypeTag)>;
     type ExecutionResults = Vec<ExecutionResult>;
+    type Error = ExecutionError;
 
     fn allow_arbitrary_function_calls() -> bool {
         SKIP_ALL_CHECKS
@@ -306,7 +382,7 @@ impl<const SKIP_ALL_CHECKS: bool> ExecutionMode for DevInspect<SKIP_ALL_CHECKS> 
         arg: Argument,
         new_value: &Value,
     ) -> Result<(), ExecutionError> {
-        let (bytes, type_tag) = value_to_bytes_and_tag(resolver, new_value)?;
+        let (bytes, type_tag) = value_to_bytes_and_tag::<Self::Error>(resolver, new_value)?;
         acc.push((arg, bytes, type_tag));
         Ok(())
     }
@@ -316,10 +392,10 @@ impl<const SKIP_ALL_CHECKS: bool> ExecutionMode for DevInspect<SKIP_ALL_CHECKS> 
         acc: &mut Self::ExecutionResults,
         argument_updates: Self::ArgumentUpdates,
         command_result: &[Value],
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         let command_bytes = command_result
             .iter()
-            .map(|value| value_to_bytes_and_tag(resolver, value))
+            .map(|value| value_to_bytes_and_tag::<Self::Error>(resolver, value))
             .collect::<Result<_, _>>()?;
         acc.push((argument_updates, command_bytes));
         Ok(())
@@ -332,7 +408,7 @@ impl<const SKIP_ALL_CHECKS: bool> ExecutionMode for DevInspect<SKIP_ALL_CHECKS> 
         arg: Argument,
         bytes: Vec<u8>,
         type_: TypeTag,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         acc.push((arg, bytes, type_));
         Ok(())
     }
@@ -341,16 +417,16 @@ impl<const SKIP_ALL_CHECKS: bool> ExecutionMode for DevInspect<SKIP_ALL_CHECKS> 
         acc: &mut Self::ExecutionResults,
         argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
         command_result: Vec<(Vec<u8>, TypeTag)>,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Self::Error> {
         acc.push((argument_updates, command_result));
         Ok(())
     }
 }
 
-fn value_to_bytes_and_tag(
+fn value_to_bytes_and_tag<E: ExecutionErrorTrait>(
     resolver: &impl TypeTagResolver,
     value: &Value,
-) -> Result<(Vec<u8>, TypeTag), ExecutionError> {
+) -> Result<(Vec<u8>, TypeTag), E> {
     let (type_tag, bytes) = match value {
         Value::Object(obj) => {
             let tag = resolver.get_type_tag(&obj.type_)?;
